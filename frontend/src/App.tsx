@@ -1,18 +1,102 @@
-import React from "react";
-import { Routes, Route, Navigate, useNavigate, useParams } from 'react-router-dom';
-import PortalShell from "./components/portal/PortalShell";
+import '@/components/SkeletonLoader3D';
+import React, { useEffect } from "react";
+import { Routes, Route, Navigate, useNavigate, useParams, useLocation } from 'react-router-dom';
+import PortalShell from '@/layouts/PortalShell';
 import { StudentPortalPage } from "./pages/student/student-portal-page";
 import { LoginPage } from "./pages/auth/login-page";
 import { RegisterPage } from "./pages/auth/register-page";
 import { ForgotPasswordPage } from "./pages/auth/forgot-password-page";
-import GlobalAiChatbot from "./components/common/GlobalAiChatbot";
-import { LandingLayout } from "./layouts/LandingLayout";
+import GlobalAiChatbot from '@/components/GlobalAiChatbot';
+import { LandingLayout } from '@/layouts/LandingLayout';
 import { HomePage } from "./pages/landing/HomePage";
 import { LaboratoriesPage } from "./pages/landing/LaboratoriesPage";
 import { FeaturesPage } from "./pages/landing/FeaturesPage";
 import { AboutPage } from "./pages/landing/AboutPage";
 
 const VALID_AUTH_ROLES = ["admin", "instructor"];
+
+const ROLE_VARIANTS: Record<string, string[]> = {
+  admin: ['admin', 'administrator', 'admin_technician', 'technician', 'super_admin', 'lab_admin'],
+  instructor: ['instructor', 'teacher'],
+  student: ['student', 'learner'],
+};
+
+const clearPrivilegedSession = () => {
+  try {
+    sessionStorage.removeItem("labtrack_token");
+    sessionStorage.removeItem("labtrack_user");
+    sessionStorage.removeItem("labtrack_pin_verified");
+    localStorage.removeItem("labtrack_token");
+    localStorage.removeItem("labtrack_user");
+  } catch {}
+};
+
+const parseJwtPayload = (token: string): Record<string, any> | null => {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
+    const json = atob(padded);
+    return JSON.parse(json);
+  } catch {
+    return null;
+  }
+};
+
+const extractJwtRoles = (payload: Record<string, any>): string[] => {
+  const raw =
+    payload.role ??
+    payload.roles ??
+    payload["http://schemas.microsoft.com/ws/2008/06/identity/claims/role"];
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw.map((r) => String(r).toLowerCase().trim());
+  return [String(raw).toLowerCase().trim()];
+};
+
+const hasValidPortalSession = (allowedRole: string): boolean => {
+  try {
+    // Never accept legacy localStorage sessions
+    localStorage.removeItem("labtrack_token");
+    localStorage.removeItem("labtrack_user");
+
+    const token = sessionStorage.getItem("labtrack_token");
+    const userStr = sessionStorage.getItem("labtrack_user");
+    const pinVerified = sessionStorage.getItem("labtrack_pin_verified");
+
+    // Must have real JWT, user payload, and completed Step 2 PIN verification in THIS tab
+    if (!token || !userStr || pinVerified !== "true") {
+      return false;
+    }
+
+    const payload = parseJwtPayload(token);
+    if (!payload) return false;
+
+    // Enforce JWT expiration strictly
+    if (typeof payload.exp === "number" && payload.exp * 1000 <= Date.now()) {
+      return false;
+    }
+
+    const expectedRole = String(allowedRole || '').toLowerCase().trim();
+    const allowedList = ROLE_VARIANTS[expectedRole] || [expectedRole];
+
+    const user = JSON.parse(userStr);
+    const userRole = String(user?.role || '').toLowerCase().trim();
+    if (!userRole || !allowedList.includes(userRole)) {
+      return false;
+    }
+
+    // Cross-check role claim inside the signed JWT itself (prevents sessionStorage tampering)
+    const jwtRoles = extractJwtRoles(payload);
+    if (jwtRoles.length > 0 && !jwtRoles.some((r) => allowedList.includes(r))) {
+      return false;
+    }
+
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 const AuthRoleGuard: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { role } = useParams<{ role: string }>();
@@ -40,25 +124,9 @@ const NotFoundPage: React.FC = () => (
   </div>
 );
 
-const ProtectedRoute = ({ allowedRole, children }: { allowedRole: string, children: React.ReactNode }) => {
-  const userStr = sessionStorage.getItem("labtrack_user") || localStorage.getItem("labtrack_user");
-  
-  if (!userStr) return <Navigate to={`/login/${allowedRole}`} replace />;
-  
-  try {
-    const user = JSON.parse(userStr);
-    const userRole = String(user.role || '').toLowerCase().trim();
-    const expectedRole = String(allowedRole || '').toLowerCase().trim();
-    const roleVariants: Record<string, string[]> = {
-      admin: ['admin', 'administrator', 'admin_technician', 'super_admin', 'lab_admin'],
-      instructor: ['instructor', 'teacher'],
-      student: ['student', 'learner']
-    };
-    const allowedList = roleVariants[expectedRole] || [expectedRole];
-    if (!user.role || !allowedList.includes(userRole)) {
-      return <Navigate to={`/login/${allowedRole}`} replace />;
-    }
-  } catch (e) {
+const ProtectedRoute = ({ allowedRole, children }: { allowedRole: string; children: React.ReactNode }) => {
+  if (!hasValidPortalSession(allowedRole)) {
+    clearPrivilegedSession();
     return <Navigate to={`/login/${allowedRole}`} replace />;
   }
   return <>{children}</>;
@@ -66,11 +134,22 @@ const ProtectedRoute = ({ allowedRole, children }: { allowedRole: string, childr
 
 export default function App() {
   const navigate = useNavigate();
-  const handleLogout = () => {
-    localStorage.removeItem("labtrack_user");
-    localStorage.removeItem("labtrack_token");
+  const location = useLocation();
+
+  // Auto-lock: Leaving /admin/* or /instructor/* (e.g., going to /, /login/*, /about, or switching URL)
+  // immediately wipes the privileged tab session so typing /admin or /instructor again forces fresh Login + PIN.
+  useEffect(() => {
+    const path = location.pathname.toLowerCase();
+    const isProtectedPortal = path.startsWith("/admin") || path.startsWith("/instructor");
+    if (!isProtectedPortal) {
+      clearPrivilegedSession();
+    }
+  }, [location.pathname]);
+
+  const handleLogout = (portalRole: "admin" | "instructor") => {
+    clearPrivilegedSession();
     sessionStorage.clear();
-    navigate("/login/admin");
+    navigate(`/login/${portalRole}`, { replace: true });
   };
 
   return (
@@ -90,10 +169,24 @@ export default function App() {
         <Route path="/register/:role" element={<AuthRoleGuard><RegisterPage /></AuthRoleGuard>} />
         <Route path="/forgot-password/:role" element={<AuthRoleGuard><ForgotPasswordPage /></AuthRoleGuard>} />
 
-        {/* SECURED PORTAL ROUTES */}
-        <Route path="/admin/*" element={<ProtectedRoute allowedRole="admin"><PortalShell userRole="ADMIN_TECHNICIAN" onLogout={handleLogout} /></ProtectedRoute>} />
-        <Route path="/instructor/*" element={<ProtectedRoute allowedRole="instructor"><PortalShell userRole="INSTRUCTOR" onLogout={handleLogout} /></ProtectedRoute>} />
-        
+        {/* SECURED PORTAL ROUTES ? STRICT JWT + PIN + TAB-ISOLATED GUARD */}
+        <Route
+          path="/admin/*"
+          element={
+            <ProtectedRoute allowedRole="admin">
+              <PortalShell userRole="ADMIN_TECHNICIAN" onLogout={() => handleLogout("admin")} />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/instructor/*"
+          element={
+            <ProtectedRoute allowedRole="instructor">
+              <PortalShell userRole="INSTRUCTOR" onLogout={() => handleLogout("instructor")} />
+            </ProtectedRoute>
+          }
+        />
+
         {/* STUDENT ROUTES */}
         <Route path="/student" element={<StudentPortalPage />} />
         <Route path="/student/:workstationId" element={<StudentPortalPage />} />

@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState } from 'react';
 
 export interface AuthContextType {
   user: any;
@@ -13,17 +13,21 @@ export interface AuthContextType {
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [user, setUser] = useState<any>(null);
-  const [token, setToken] = useState<string | null>(null);
-
-  useEffect(() => {
+  const [user, setUser] = useState<any>(() => {
     try {
-      const rawUser = sessionStorage.getItem("labtrack_user") || localStorage.getItem("labtrack_user");
-      const rawToken = sessionStorage.getItem("labtrack_token") || localStorage.getItem("labtrack_token");
-      if (rawUser) setUser(JSON.parse(rawUser));
-      if (rawToken) setToken(rawToken);
-    } catch (e) {}
-  }, []);
+      const rawUser = sessionStorage.getItem("labtrack_user");
+      return rawUser ? JSON.parse(rawUser) : null;
+    } catch {
+      return null;
+    }
+  });
+  const [token, setToken] = useState<string | null>(() => {
+    try {
+      return sessionStorage.getItem("labtrack_token");
+    } catch {
+      return null;
+    }
+  });
 
   const setSession = (u: any, t?: string) => {
     setUser(u);
